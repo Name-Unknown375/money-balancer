@@ -1,0 +1,17 @@
+version: "3.8"
+services:
+  money-balancer:
+    image: ghcr.io/dorianim/money-balancer
+    restart: unless-stopped
+    ports:
+      - "80:8000"
+    volumes:
+      - app-data:/data
+    environment:
+      - MONEYBALANCER_JWT_SECRET=${MONEYBALANCER_JWT_SECRET}
+      - ROCKET_ADDRESS=0.0.0.0
+      - ROCKET_PORT=8000
+
+volumes:
+  app-data:
+    driver: local

@@ -1,0 +1,204 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Deploy Money Balancer on a single EC2 instance with Docker.
+  Creates a VPC, public subnet, security group, and EC2 instance.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+    Description: EC2 instance type (t3.micro is free-tier eligible)
+
+  KeyPairName:
+    Type: AWS::EC2::KeyPair::KeyName
+    Description: Name of an existing EC2 key pair for SSH access
+
+  JwtSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: A random secret string used for JWT signing (min 16 characters)
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 AMI (auto-resolved)
+
+Resources:
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: money-balancer-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: money-balancer-igw
+
+  AttachGateway:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  PublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      Tags:
+        - Key: Name
+          Value: money-balancer-subnet
+
+  RouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+      Tags:
+        - Key: Name
+          Value: money-balancer-rt
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: AttachGateway
+    Properties:
+      RouteTableId: !Ref RouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  SubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet
+      RouteTableId: !Ref RouteTable
+
+  SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow HTTP and SSH access to Money Balancer
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP access
+        - IpProtocol: tcp
+          FromPort: 22
+          ToPort: 22
+          CidrIp: 0.0.0.0/0
+          Description: SSH access
+      Tags:
+        - Key: Name
+          Value: money-balancer-sg
+
+  EC2Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      InstanceType: !Ref InstanceType
+      KeyName: !Ref KeyPairName
+      ImageId: !Ref LatestAmiId
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref SecurityGroup
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 20
+            VolumeType: gp3
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash -xe
+          # Install Docker
+          yum update -y
+          yum install -y docker
+          systemctl enable docker
+          systemctl start docker
+
+          # Install Docker Compose plugin
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -SL "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-x86_64" \
+            -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+
+          # Create app directory
+          mkdir -p /opt/money-balancer
+          cd /opt/money-balancer
+
+          # Write environment file
+          cat > .env <<'ENVEOF'
+          MONEYBALANCER_JWT_SECRET=${JwtSecret}
+          ENVEOF
+          chmod 600 .env
+
+          # Write docker-compose file
+          cat > docker-compose.yml <<'COMPOSEEOF'
+          version: "3.8"
+          services:
+            money-balancer:
+              image: ghcr.io/dorianim/money-balancer
+              restart: unless-stopped
+              ports:
+                - "80:8000"
+              volumes:
+                - app-data:/data
+              environment:
+                - MONEYBALANCER_JWT_SECRET=${MONEYBALANCER_JWT_SECRET}
+                - ROCKET_ADDRESS=0.0.0.0
+                - ROCKET_PORT=8000
+          volumes:
+            app-data:
+              driver: local
+          COMPOSEEOF
+
+          # Pull and start the app
+          docker compose up -d
+
+          # Create a systemd service to start on reboot
+          cat > /etc/systemd/system/money-balancer.service <<'SVCEOF'
+          [Unit]
+          Description=Money Balancer
+          After=docker.service
+          Requires=docker.service
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          WorkingDirectory=/opt/money-balancer
+          ExecStart=/usr/local/lib/docker/cli-plugins/docker-compose up -d
+          ExecStop=/usr/local/lib/docker/cli-plugins/docker-compose down
+
+          [Install]
+          WantedBy=multi-user.target
+          SVCEOF
+
+          systemctl enable money-balancer.service
+      Tags:
+        - Key: Name
+          Value: money-balancer
+
+Outputs:
+  PublicIP:
+    Description: Public IP address of the Money Balancer instance
+    Value: !GetAtt EC2Instance.PublicIp
+
+  AppURL:
+    Description: URL to access Money Balancer
+    Value: !Sub "http://${EC2Instance.PublicIp}"
+
+  SSHCommand:
+    Description: SSH command to connect to the instance
+    Value: !Sub "ssh -i ${KeyPairName}.pem ec2-user@${EC2Instance.PublicIp}"
